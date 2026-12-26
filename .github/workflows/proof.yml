@@ -1,0 +1,89 @@
+name: proof
+on:
+  push:
+    branches: [proof-cert-expiry]
+permissions:
+  contents: read
+jobs:
+  t:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        certs: [present, renewed]
+        at: [now, "2028-05-28 12:00:00", "2028-05-30 12:00:00", "2029-10-01 12:00:00", "2035-01-01 12:00:00"]
+    env:
+      AT: ${{ matrix.at }}
+      BUNDLE_JOBS: 4
+      BUNDLE_RETRY: 3
+      CI: true
+      NATS_SERVER_VERSION: v2.15.0
+      SKIP_RAILS: true
+      # every spec file that names a file under spec/configs/certs
+      SPECS: spec/client_tls_spec.rb spec/client_cluster_tls_reconnect_spec.rb spec/client_discovered_servers_spec.rb spec/socket_spec.rb spec/client_ws_spec.rb
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.4"
+          bundler-cache: true
+      - name: download nats-server with the real clock
+        run: scripts/nats-server --version
+      - name: put back the present certificates (upstream main 9fc211b)
+        if: matrix.certs == 'present'
+        run: git checkout 9fc211bfe00d66d12aa662f4e81568937eb7b257 -- spec/configs/certs/nats-service.localhost
+      - name: certificates
+        run: |
+          for f in $(find spec/configs/certs -name '*.pem' | sort); do
+            grep -q 'BEGIN CERTIFICATE' "$f" || continue
+            printf '%s  %s  %s\n' "$(sha256sum < "$f" | cut -c1-12)" "$(openssl x509 -in "$f" -noout -enddate)" "$f"
+          done
+      - name: specs with the clock at ${{ matrix.at }}
+        run: |
+          OUT="$RUNNER_TEMP/out"; mkdir -p "$OUT"
+          restore() { :; }
+          if [ "$AT" != now ]; then
+            REAL0=$(date +%s)
+            sudo timedatectl set-ntp false || true
+            sudo date -u -s "$AT" >/dev/null
+            FAKE0=$(date +%s)
+            restore() {
+              sudo date -u -s "@$(( REAL0 + $(date +%s) - FAKE0 ))" >/dev/null
+              sudo timedatectl set-ntp true || true
+              restore() { :; }
+            }
+            trap restore EXIT
+          fi
+          {
+            echo "system clock before the specs: $(date -u '+%Y-%m-%d %H:%M:%S') UTC"
+            bundle exec ruby proof/control.rb
+            echo "nats-server (Go) log line at this clock:"
+            timeout 2 scripts/nats-server -a 127.0.0.1 -p 14999 2>&1 | head -n 1 || true
+          } > "$OUT/clock.txt" 2>&1
+          bundle exec rspec $SPECS --no-color --format documentation --format json --out "$OUT/run1.json" > "$OUT/run1.txt" 2>&1
+          rc=$?; rc1=$rc; rc2=-
+          if [ "$rc" != 0 ]; then
+            # the project's CI reruns the failed examples once
+            bundle exec rspec $SPECS --only-failures --no-color --format documentation --format json --out "$OUT/run2.json" > "$OUT/run2.txt" 2>&1
+            rc=$?; rc2=$rc
+          fi
+          echo "system clock after the specs: $(date -u '+%Y-%m-%d %H:%M:%S') UTC" >> "$OUT/clock.txt"
+          restore
+          echo "system clock restored: $(date -u '+%Y-%m-%d %H:%M:%S') UTC" >> "$OUT/clock.txt"
+          echo "::group::clock"; cat "$OUT/clock.txt"; echo "::endgroup::"
+          echo "::group::first run"; cat "$OUT/run1.txt"; echo "::endgroup::"
+          if [ -f "$OUT/run2.txt" ]; then echo "::group::rerun of the failed examples"; cat "$OUT/run2.txt"; echo "::endgroup::"; fi
+          {
+            echo "certs=${{ matrix.certs }} at=$AT rspec exit: first run $rc1, rerun $rc2"
+            ruby proof/summary.rb "$OUT/run1.json"
+            if [ -f "$OUT/run2.json" ]; then ruby proof/summary.rb "$OUT/run2.json"; fi
+          } | tee "$OUT/summary.txt"
+          exit $rc
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: out-${{ matrix.certs }}-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/out
