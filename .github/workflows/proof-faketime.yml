@@ -11,11 +11,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        certs: [present]
-        at: ["2028-05-30 12:00:00", "2029-10-01 12:00:00", "2035-01-01 12:00:00"]
-        include:
-          - certs: renewed
-            at: "2028-05-30 12:00:00"
+        certs: [present, renewed]
+        at: [now, "2028-05-28 12:00:00", "2028-05-30 12:00:00", "2029-10-01 12:00:00", "2035-01-01 12:00:00"]
     env:
       AT: ${{ matrix.at }}
       BUNDLE_JOBS: 4
@@ -48,20 +45,28 @@ jobs:
       - name: specs, Ruby's clock at ${{ matrix.at }} (libfaketime; nats-server keeps the real clock)
         run: |
           OUT="$RUNNER_TEMP/out"; mkdir -p "$OUT"
-          ft() { LD_PRELOAD=/usr/lib/x86_64-linux-gnu/faketime/libfaketime.so.1 FAKETIME="@$AT" DONT_FAKE_MONOTONIC=1 "$@"; }
+          if [ "$AT" = now ]; then
+            ft() { "$@"; }
+          else
+            ft() { LD_PRELOAD=/usr/lib/x86_64-linux-gnu/faketime/libfaketime.so.1 FAKETIME="@$AT" DONT_FAKE_MONOTONIC=1 "$@"; }
+          fi
           echo "system clock: $(date -u '+%Y-%m-%d %H:%M:%S') UTC"
           ft bundle exec ruby proof/control.rb || true
           echo "nats-server (Go) log line:"
           ft timeout 2 scripts/nats-server -a 127.0.0.1 -p 14999 2>&1 | head -n 1 || true
           rc=0
           t0=$(date +%s)
-          ft timeout -s INT -k 240 1200 bundle exec rspec $SPECS --no-color --format documentation --format json --out "$OUT/run1.json" 2>&1 | tee "$OUT/run1.txt" || rc=$?
+          ft timeout -s INT -k 240 1500 bundle exec rspec $SPECS --no-color --format documentation --format json --out "$OUT/run1.json" > "$OUT/run1.txt" 2>&1 || rc=$?
           t1=$(date +%s)
+          cat "$OUT/run1.txt"
           rc1=$rc; rc2=-
-          if [ "$rc" != 0 ]; then
-            # the project's CI reruns the failed examples once
+          failed=$(ruby -rjson -e 'puts JSON.parse(File.read(ARGV[0]))["summary"]["failure_count"]' "$OUT/run1.json" 2>/dev/null || echo 999)
+          if [ "$rc" != 0 ] && [ "$failed" -le 10 ]; then
+            # the project's CI reruns the failed examples once; done here when 10 or fewer failed
+            # (the examples that fail on an expired certificate include some that wait 180 s each)
             rc=0
-            ft timeout -s INT -k 240 720 bundle exec rspec $SPECS --only-failures --no-color --format documentation --format json --out "$OUT/run2.json" 2>&1 | tee "$OUT/run2.txt" || rc=$?
+            ft timeout -s INT -k 240 720 bundle exec rspec $SPECS --only-failures --no-color --format documentation --format json --out "$OUT/run2.json" > "$OUT/run2.txt" 2>&1 || rc=$?
+            cat "$OUT/run2.txt"
             rc2=$rc
           fi
           {
