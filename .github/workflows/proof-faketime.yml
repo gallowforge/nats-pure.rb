@@ -1,0 +1,74 @@
+name: proof-faketime
+on:
+  push:
+    branches: [proof-cert-expiry-faketime]
+permissions:
+  contents: read
+jobs:
+  t:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        certs: [present, renewed]
+        at: ["2028-05-28 12:00:00", "2028-05-30 12:00:00", "2029-10-01 12:00:00", "2035-01-01 12:00:00"]
+    env:
+      AT: ${{ matrix.at }}
+      BUNDLE_JOBS: 4
+      BUNDLE_RETRY: 3
+      CI: true
+      NATS_SERVER_VERSION: v2.15.0
+      SKIP_RAILS: true
+      # every spec file that names a file under spec/configs/certs
+      SPECS: spec/client_tls_spec.rb spec/client_cluster_tls_reconnect_spec.rb spec/client_discovered_servers_spec.rb spec/socket_spec.rb spec/client_ws_spec.rb
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 10
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.4"
+          bundler-cache: true
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq libfaketime && ls -l /usr/lib/x86_64-linux-gnu/faketime/
+      - name: download nats-server
+        run: scripts/nats-server --version
+      - name: put back the present certificates (upstream main 9fc211b)
+        if: matrix.certs == 'present'
+        run: git checkout 9fc211bfe00d66d12aa662f4e81568937eb7b257 -- spec/configs/certs/nats-service.localhost
+      - name: certificates
+        run: |
+          for f in $(find spec/configs/certs -name '*.pem' | sort); do
+            grep -q 'BEGIN CERTIFICATE' "$f" || continue
+            printf '%s  %s  %s\n' "$(sha256sum < "$f" | cut -c1-12)" "$(openssl x509 -in "$f" -noout -enddate)" "$f"
+          done
+      - name: specs, Ruby's clock at ${{ matrix.at }} (libfaketime; nats-server keeps the real clock)
+        run: |
+          OUT="$RUNNER_TEMP/out"; mkdir -p "$OUT"
+          ft() { LD_PRELOAD=/usr/lib/x86_64-linux-gnu/faketime/libfaketime.so.1 FAKETIME="@$AT" DONT_FAKE_MONOTONIC=1 "$@"; }
+          echo "system clock: $(date -u '+%Y-%m-%d %H:%M:%S') UTC"
+          ft bundle exec ruby proof/control.rb || true
+          echo "nats-server (Go) log line:"
+          ft timeout 2 scripts/nats-server -a 127.0.0.1 -p 14999 2>&1 | head -n 1 || true
+          rc=0
+          t0=$(date +%s)
+          ft timeout -s INT -k 240 1200 bundle exec rspec $SPECS --no-color --format documentation --format json --out "$OUT/run1.json" 2>&1 | tee "$OUT/run1.txt" || rc=$?
+          t1=$(date +%s)
+          rc1=$rc; rc2=-
+          if [ "$rc" != 0 ]; then
+            # the project's CI reruns the failed examples once
+            rc=0
+            ft timeout -s INT -k 240 720 bundle exec rspec $SPECS --only-failures --no-color --format documentation --format json --out "$OUT/run2.json" 2>&1 | tee "$OUT/run2.txt" || rc=$?
+            rc2=$rc
+          fi
+          {
+            echo "certs=${{ matrix.certs }} at=$AT (libfaketime) rspec exit: first run $rc1 (took $(( t1 - t0 )) s), rerun $rc2"
+            ruby proof/summary.rb "$OUT/run1.json"
+            if [ -f "$OUT/run2.json" ]; then ruby proof/summary.rb "$OUT/run2.json"; fi
+          } | tee "$OUT/summary.txt"
+          exit $rc
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: out-${{ matrix.certs }}-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/out
