@@ -7,7 +7,7 @@ permissions:
 jobs:
   t:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 70
     strategy:
       fail-fast: false
       matrix:
@@ -64,12 +64,15 @@ jobs:
             timeout 2 scripts/nats-server -a 127.0.0.1 -p 14999 2>&1 | head -n 1 || true
           } > "$OUT/clock.txt" 2>&1
           rc=0
-          bundle exec rspec $SPECS --no-color --format documentation --format json --out "$OUT/run1.json" > "$OUT/run1.txt" 2>&1 || rc=$?
+          # bounded, so that the summary below is always reached: an interrupted run says so (exit 124)
+          t0=$(date +%s)
+          timeout -s INT -k 240 1500 bundle exec rspec $SPECS --no-color --format documentation --format json --out "$OUT/run1.json" > "$OUT/run1.txt" 2>&1 || rc=$?
+          t1=$(date +%s)
           rc1=$rc; rc2=-
           if [ "$rc" != 0 ]; then
             # the project's CI reruns the failed examples once
             rc=0
-            bundle exec rspec $SPECS --only-failures --no-color --format documentation --format json --out "$OUT/run2.json" > "$OUT/run2.txt" 2>&1 || rc=$?
+            timeout -s INT -k 240 720 bundle exec rspec $SPECS --only-failures --no-color --format documentation --format json --out "$OUT/run2.json" > "$OUT/run2.txt" 2>&1 || rc=$?
             rc2=$rc
           fi
           echo "system clock after the specs: $(date -u '+%Y-%m-%d %H:%M:%S') UTC" >> "$OUT/clock.txt"
@@ -79,7 +82,7 @@ jobs:
           echo "::group::first run"; cat "$OUT/run1.txt"; echo "::endgroup::"
           if [ -f "$OUT/run2.txt" ]; then echo "::group::rerun of the failed examples"; cat "$OUT/run2.txt"; echo "::endgroup::"; fi
           {
-            echo "certs=${{ matrix.certs }} at=$AT rspec exit: first run $rc1, rerun $rc2"
+            echo "certs=${{ matrix.certs }} at=$AT rspec exit: first run $rc1 (took $(( t1 - t0 )) s), rerun $rc2"
             ruby proof/summary.rb "$OUT/run1.json"
             if [ -f "$OUT/run2.json" ]; then ruby proof/summary.rb "$OUT/run2.json"; fi
           } | tee "$OUT/summary.txt"
