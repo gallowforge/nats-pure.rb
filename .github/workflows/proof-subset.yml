@@ -1,18 +1,18 @@
-name: proof
+name: proof-subset
 on:
   push:
-    branches: [proof-cert-expiry]
+    branches: [proof-cert-expiry-subset]
 permissions:
   contents: read
 jobs:
   t:
     runs-on: ubuntu-latest
-    timeout-minutes: 70
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         certs: [present, renewed]
-        at: [now, "2028-05-28 12:00:00", "2028-05-30 12:00:00", "2029-10-01 12:00:00", "2035-01-01 12:00:00"]
+        at: ["2028-05-28 12:00:00", "2028-05-30 12:00:00"]
     env:
       AT: ${{ matrix.at }}
       BUNDLE_JOBS: 4
@@ -20,8 +20,9 @@ jobs:
       CI: true
       NATS_SERVER_VERSION: v2.15.0
       SKIP_RAILS: true
-      # every spec file that names a file under spec/configs/certs
-      SPECS: spec/client_tls_spec.rb spec/client_cluster_tls_reconnect_spec.rb spec/client_discovered_servers_spec.rb spec/socket_spec.rb spec/client_ws_spec.rb
+      # the two fast spec files that use the nats-service.localhost certificates (client_tls_spec.rb needs 16 minutes once they
+      # have expired, and a runner whose clock is moved for that long does not report back)
+      SPECS: spec/client_cluster_tls_reconnect_spec.rb spec/client_discovered_servers_spec.rb
     steps:
       - uses: actions/checkout@v4
         with:
@@ -66,13 +67,13 @@ jobs:
           rc=0
           # bounded, so that the summary below is always reached: an interrupted run says so (exit 124)
           t0=$(date +%s)
-          timeout -s INT -k 240 1500 bundle exec rspec $SPECS --no-color --format documentation --format json --out "$OUT/run1.json" > "$OUT/run1.txt" 2>&1 || rc=$?
+          timeout -s INT -k 60 240 bundle exec rspec $SPECS --no-color --format documentation --format json --out "$OUT/run1.json" > "$OUT/run1.txt" 2>&1 || rc=$?
           t1=$(date +%s)
           rc1=$rc; rc2=-
           if [ "$rc" != 0 ]; then
             # the project's CI reruns the failed examples once
             rc=0
-            timeout -s INT -k 240 720 bundle exec rspec $SPECS --only-failures --no-color --format documentation --format json --out "$OUT/run2.json" > "$OUT/run2.txt" 2>&1 || rc=$?
+            timeout -s INT -k 60 180 bundle exec rspec $SPECS --only-failures --no-color --format documentation --format json --out "$OUT/run2.json" > "$OUT/run2.txt" 2>&1 || rc=$?
             rc2=$rc
           fi
           echo "system clock after the specs: $(date -u '+%Y-%m-%d %H:%M:%S') UTC" >> "$OUT/clock.txt"
